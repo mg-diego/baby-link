@@ -1,12 +1,13 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from core.pagination import fetch_all
 from core.timeutils import UTC
 from services import event_service as event_service_module
 from services.event_service import EventService
 from services.home_assistant_service import HomeAssistantService
+from services.prediction_service import PredictionService
 from tests.fakes import FakeBabyRepository, FakeEventRepository
-from tests.synthetic import MADRID, event, local
+from tests.synthetic import MADRID, event, local, make_day, make_history
 
 
 def _service(rows):
@@ -54,10 +55,11 @@ def test_fetch_all_paginates():
     assert calls == [(0, 999), (1000, 1999), (2000, 2999)]
 
 
-def _ha(rows, now):
+def _ha(rows, now, predictions=False):
     babies = FakeBabyRepository([{"id": "b", "user_id": "u", "name": "Bebé", "dob": "2025-08-01"}])
     events = FakeEventRepository([{**r, "baby_id": "b"} for r in rows])
-    return HomeAssistantService(babies, events, MADRID, clock=lambda: now)
+    prediction_service = PredictionService(events, babies, MADRID, clock=lambda: now) if predictions else None
+    return HomeAssistantService(babies, events, MADRID, clock=lambda: now, prediction_service=prediction_service)
 
 
 def test_home_assistant_counts_night_and_naps_since_midnight():
@@ -81,12 +83,61 @@ def test_home_assistant_state():
     today = date(2026, 3, 11)
     bed = local(today, 20)
     summary = _ha([event("woke_up", local(today, 7)), event("bed_time", bed)], local(today, 22)).get_summary("b")
-    assert summary["current_state"] == {"is_sleeping": True, "current_sleep_type": "Noche",
-                                        "sleeping_since": event("bed_time", bed)["start_time"]}
+    bed_iso = event("bed_time", bed)["start_time"]
+    assert summary["current_state"] == {
+        "state": "night", "is_sleeping": True, "current_sleep_type": "Noche", "sleeping_since": bed_iso,
+        "last_fell_asleep": bed_iso, "last_woke_up": event("woke_up", local(today, 7))["start_time"],
+    }
 
     waking = _ha([event("bed_time", bed), event("night_waking", local(today, 23))], local(today, 23, 10)).get_summary("b")
     assert waking["current_state"]["is_sleeping"] is False
+    assert waking["current_state"]["state"] == "night_waking"
+    # Un despertar nocturno no es "se despertó": la noche sigue abierta
+    assert waking["current_state"]["last_fell_asleep"] == bed_iso
+    assert waking["current_state"]["last_woke_up"] is None
 
     nap = _ha([event("woke_up", local(today, 7)), event("nap", local(today, 10))], local(today, 10, 30)).get_summary("b")
     assert nap["current_state"]["current_sleep_type"] == "Siesta"
+    assert nap["current_state"]["state"] == "nap"
+
+
+def test_home_assistant_awake_keeps_last_sleep_times():
+    today = date(2026, 3, 11)
+    nap = event("nap", local(today, 9, 30), local(today, 11))
+    summary = _ha([event("woke_up", local(today, 7)), nap], local(today, 12)).get_summary("b")
+    state = summary["current_state"]
+    assert state["state"] == "awake" and state["is_sleeping"] is False
+    assert state["sleeping_since"] is None
+    assert state["last_fell_asleep"] == nap["start_time"]
+    assert state["last_woke_up"] == nap["end_time"]
+
+
+def test_home_assistant_predictions_come_from_engine():
+    today = date(2026, 3, 11)
+    rows = make_history(today - timedelta(days=14), 14) + make_day(today)[:2]  # despertar + 1.ª siesta
+    now = local(today, 12)
+    predictions = _ha(rows, now, predictions=True).get_summary("b")["predictions"]
+
+    bed = datetime.fromisoformat(predictions["next_bedtime"].replace("Z", "+00:00"))
+    nap = datetime.fromisoformat(predictions["next_nap"].replace("Z", "+00:00"))
+    wake = datetime.fromisoformat(predictions["next_wake"].replace("Z", "+00:00"))
+    # Historial sintético: segunda siesta a las 14:00, a dormir a las 19:00, despertar a las 7:00
+    assert local(today, 18) <= bed <= local(today, 20)
+    assert local(today, 13) <= nap <= local(today, 15)
+    assert local(today + timedelta(days=1), 6) <= wake <= local(today + timedelta(days=1), 8)
+
+
+def test_home_assistant_predictions_never_break_summary():
+    class Broken:
+        def calculate_predictions(self, baby_id):
+            raise RuntimeError("boom")
+
+    today = date(2026, 3, 11)
+    service = _ha([event("woke_up", local(today, 7))], local(today, 12))
+    empty = {"next_bedtime": None, "next_nap": None, "next_wake": None}
+    assert service.get_summary("b")["predictions"] == empty  # sin servicio de predicciones
+    service.prediction_service = Broken()
+    assert service.get_summary("b")["predictions"] == empty
+    # Sin historial suficiente el motor responde insufficient_data: también None
+    assert _ha([event("woke_up", local(today, 7))], local(today, 12), predictions=True).get_summary("b")["predictions"] == empty
 
