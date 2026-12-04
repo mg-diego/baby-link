@@ -129,5 +129,8 @@ def get_home_assistant_service(
     baby_repository: BabyRepository = Depends(get_baby_repository),
     event_repository: EventRepository = Depends(get_event_repository),
     settings: Settings = Depends(get_settings),
+    prediction_service: PredictionService = Depends(get_prediction_service),
 ) -> HomeAssistantService:
-    return HomeAssistantService(baby_repository, event_repository, settings.tz)
+    return HomeAssistantService(
+        baby_repository, event_repository, settings.tz, prediction_service=prediction_service
+    )
